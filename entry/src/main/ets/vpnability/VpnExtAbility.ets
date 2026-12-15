@@ -6,6 +6,7 @@ import { util } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
 import clashCore, { CoreStats } from 'libclash_core.so';
 import {
+  BUNDLE_NAME,
   STATE_ERROR,
   STATE_RUNNING,
   STATE_STARTING,
@@ -134,7 +135,10 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       mtu: 1400,
       isIPv4Accepted: true,
       // 阻塞模式：没有数据时读取线程等待，而不是立即返回
-      isBlocking: true
+      isBlocking: true,
+      // 应用自身的请求（如下载订阅）不经过自己的 VPN，始终直连：
+      // 订阅服务器通常可以直连，经代理节点访问反而可能被对方拒绝。
+      blockedApplications: [BUNDLE_NAME]
     };
 
     this.vpnConnection?.create(config).then((fd: number) => {

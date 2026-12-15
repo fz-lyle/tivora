@@ -9,6 +9,8 @@ import { Icon } from '../components/Icon';
 import { SheetPanel } from '../components/SheetPanel';
 import {
   ProfileSource,
+  UPDATE_INTERVALS,
+  dueSources,
   errorText,
   importFile,
   importUrl,
@@ -33,6 +35,10 @@ import {
 const DOMAIN = 0x0000;
 const TAG = 'Index';
 const TICK_INTERVAL_MS = 500;
+// 应用打开期间，隔这么久检查一次有没有到期的订阅。
+const AUTO_CHECK_INTERVAL_MS = 5 * 60 * 1000;
+// 自动更新失败后，至少隔这么久才重试。
+const AUTO_RETRY_DELAY_MS = 30 * 60 * 1000;
 // 等待系统授权弹窗或内核启动的最长时间，超过后回到“未连接”。
 const CONNECT_TIMEOUT_MS = 60000;
 const LATENCY_TIMEOUT_MS = 3000;
@@ -173,6 +179,17 @@ struct Index {
   @State selected: string = '';
   @State favorites: string[] = [];
   @State autoReconnect: boolean = true;
+  /** 到期的订阅是否自动重新下载 */
+  @State autoUpdate: boolean = true;
+  /** 订阅自动更新的间隔（小时） */
+  @State updateHours: number = 12;
+  @State updating: boolean = false;
+  /** 最近一次自动更新的失败说明，成功或还没更新过时为空 */
+  @State updateNote: string = '';
+  /** 上次检查订阅是否到期的时间，避免频繁检查 */
+  private lastCheck: number = 0;
+  /** 更新失败后，到这个时间点之前不再重试 */
+  private retryAt: number = 0;
   @State keyword: string = '';
   @State sources: ProfileSource[] = [];
   /** 导入面板里输入的订阅链接 */
@@ -798,6 +815,73 @@ struct Index {
         .borderRadius(19)
         .margin({ top: 8, bottom: 8 })
 
+        Text('订阅')
+          .fontSize(13)
+          .fontColor(MUTED)
+          .width('100%')
+          .margin({ top: 12 })
+        Row({ space: 12 }) {
+          Column({ space: 3 }) {
+            Text('自动更新订阅')
+              .fontSize(15)
+              .fontColor(TEXT)
+            Text('打开应用期间定时检查，更新的节点在下次连接时生效')
+              .fontSize(13)
+              .fontColor(MUTED)
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+          Toggle({ type: ToggleType.Switch, isOn: this.autoUpdate })
+            .width(44)
+            .height(26)
+            .selectedColor('#239d88')
+            .switchPointColor('#ffffff')
+            .onChange((isOn: boolean) => {
+              this.autoUpdate = isOn;
+              this.saveSetting('autoUpdate', isOn);
+            })
+        }
+        .width('100%')
+        .padding(15)
+        .backgroundColor(CARD)
+        .borderRadius(19)
+        .margin({ top: 8 })
+
+        if (this.autoUpdate) {
+          Row({ space: 8 }) {
+            Text('更新间隔')
+              .fontSize(15)
+              .fontColor(TEXT)
+              .layoutWeight(1)
+            ForEach(UPDATE_INTERVALS, (hours: number) => {
+              Text(`${hours} 小时`)
+                .fontSize(14)
+                .fontColor(this.updateHours === hours ? '#123342' : TEXT)
+                .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+                .backgroundColor(this.updateHours === hours ? ACCENT : TILE)
+                .borderRadius(12)
+                .onClick(() => {
+                  this.updateHours = hours;
+                  this.saveSetting('updateHours', hours);
+                  this.autoRefresh();
+                })
+            })
+          }
+          .width('100%')
+          .padding(15)
+          .backgroundColor(CARD)
+          .borderRadius(19)
+          .margin({ top: 8 })
+          .alignItems(VerticalAlign.Center)
+        }
+
+        Text(this.updateStatus())
+          .fontSize(13)
+          .fontColor(this.updateNote !== '' ? WARN : MUTED)
+          .width('100%')
+          .margin({ top: 8 })
+          .padding({ left: 4 })
+
         Text('隐私')
           .fontSize(13)
           .fontColor(MUTED)
@@ -963,7 +1047,7 @@ struct Index {
               .fontColor(TEXT)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text(`${source.count} 个节点 · ${sourceTime(source.addedAt)}${source.url === '' ? '' : ' · 订阅'}`)
+            Text(`${source.count} 个节点 · ${sourceTime(source.addedAt)}${source.url === '' ? ' 导入' : ' 更新'}`)
               .fontSize(13)
               .fontColor(MUTED)
           }
@@ -1186,9 +1270,12 @@ struct Index {
     if (next === MODE_CONNECTED) {
       this.clock = formatDuration((Date.now() - this.connectSince) / 1000);
     }
+    if (Date.now() - this.lastCheck > AUTO_CHECK_INTERVAL_MS) {
+      this.autoRefresh();
+    }
   }
 
-  private async load(): Promise<void> {
+  private async load(checkUpdate: boolean = true): Promise<void> {
     const config = await rebuildConfig(this.context.filesDir, this.context.resourceManager);
     let list: NodeList = { nodes: [], default: '' };
     if (config !== '') {
@@ -1206,10 +1293,68 @@ struct Index {
     }
     this.favorites = JSON.parse(store.getSync('favorites', '[]') as string) as string[];
     this.autoReconnect = store.getSync('autoReconnect', true) as boolean;
+    this.autoUpdate = store.getSync('autoUpdate', true) as boolean;
+    this.updateHours = store.getSync('updateHours', 12) as number;
     this.tick();
+    if (checkUpdate) {
+      this.autoRefresh();
+    }
     this.testLatency().catch((err: BusinessError) => {
       hilog.warn(DOMAIN, TAG, 'latency test failed: %{public}s', JSON.stringify(err));
     });
+  }
+
+  // 设置页显示的订阅更新状态。
+  private updateStatus(): string {
+    if (this.updating) {
+      return '正在更新订阅…';
+    }
+    if (this.updateNote !== '') {
+      return this.updateNote;
+    }
+    let latest = 0;
+    for (const source of this.sources) {
+      if (source.url !== '' && source.addedAt > latest) {
+        latest = source.addedAt;
+      }
+    }
+    return latest === 0 ? '还没有导入订阅链接' : `上次更新：${sourceTime(latest)}`;
+  }
+
+  // 到期的订阅自动重新下载。单个来源失败时保留原内容，只在设置页说明原因。
+  private async autoRefresh(): Promise<void> {
+    this.lastCheck = Date.now();
+    if (!this.autoUpdate || this.updating || this.importBusy || this.sheet === 'import' || Date.now() < this.retryAt) {
+      return;
+    }
+    const due = dueSources(this.sources, this.updateHours);
+    if (due.length === 0) {
+      return;
+    }
+    this.updating = true;
+    const failures: string[] = [];
+    let refreshError = false;
+    try {
+      for (const source of due) {
+        try {
+          await importUrl(this.context.filesDir, source.url);
+        } catch (err) {
+          failures.push(`${source.name}：${errorText(err)}`);
+        }
+      }
+      try {
+        await this.refreshNodes();
+      } catch (err) {
+        refreshError = true;
+      }
+    } finally {
+      this.updating = false;
+    }
+    // 有来源失败时保留它的到期时间，稍后重试；全部成功才清掉提示。
+    if (failures.length > 0 || refreshError) {
+      this.retryAt = Date.now() + AUTO_RETRY_DELAY_MS;
+    }
+    this.updateNote = failures.length === 0 ? (refreshError ? '更新后的配置没有生效，请重新打开应用' : '') : `更新失败：${failures.join('；')}`;
   }
 
   private saveSetting(key: string, value: preferences.ValueType): void {
@@ -1228,7 +1373,7 @@ struct Index {
   // 重新合并全部来源，并刷新节点列表和当前选中的节点。
   private async refreshNodes(): Promise<void> {
     try {
-      await this.load();
+      await this.load(false);
       if (this.selectedNode() !== null) {
         this.saveSetting('node', this.selected);
       }

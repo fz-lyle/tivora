@@ -19,8 +19,17 @@ export interface ProfileSource {
   url: string;
   /** 导入时的节点数量 */
   count: number;
-  /** 导入时间（毫秒时间戳） */
+  /** 最近一次导入或更新的时间（毫秒时间戳） */
   addedAt: number;
+}
+
+// 订阅自动更新的间隔可选值（小时）。
+export const UPDATE_INTERVALS: number[] = [6, 12, 24];
+
+/** 按更新间隔筛选出到期的订阅来源；本地文件不参与自动更新。 */
+export function dueSources(sources: ProfileSource[], intervalHours: number): ProfileSource[] {
+  const deadline = Date.now() - intervalHours * 60 * 60 * 1000;
+  return sources.filter((source: ProfileSource) => source.url !== '' && source.addedAt < deadline);
 }
 
 // 应用自带的基础配置：通用设置、分组和规则，不含节点。
@@ -153,8 +162,8 @@ function saveSource(dir: string, content: string, name: string, url: string): Pr
     throw new Error('内容里没有节点');
   }
   const sources = readSources(dir);
-  // 同一链接只保留一份，再次导入即更新。
-  const kept = url === '' ? sources : sources.filter((source: ProfileSource) => source.url !== url);
+  // 同一链接只保留一份，再次导入或自动更新时替换原来的内容，并保留它在列表里的位置。
+  const index = url === '' ? -1 : sources.findIndex((source: ProfileSource) => source.url === url);
   const addedAt = Date.now();
   const source: ProfileSource = { id: addedAt.toString(), name: name, url: url, count: count, addedAt: addedAt };
   const folder = `${dir}/${SOURCE_DIR}`;
@@ -164,7 +173,18 @@ function saveSource(dir: string, content: string, name: string, url: string): Pr
     // 目录已存在。
   }
   writeText(`${folder}/${source.id}.yaml`, content);
-  writeText(`${dir}/${SOURCE_LIST}`, JSON.stringify([...kept, source]));
+  if (index < 0) {
+    sources.push(source);
+  } else {
+    const old = sources[index];
+    sources[index] = source;
+    try {
+      fileIo.unlinkSync(`${folder}/${old.id}.yaml`);
+    } catch (err) {
+      // 原来的文件已经不存在。
+    }
+  }
+  writeText(`${dir}/${SOURCE_LIST}`, JSON.stringify(sources));
   return source;
 }
 
