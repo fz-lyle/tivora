@@ -4,6 +4,18 @@
 
 Tivora is a VPN client for HarmonyOS. The UI is written in ArkTS and the proxy core is built on the open-source [clash-rs](https://github.com/Watfaq/clash-rs) project. The app ships without any nodes; users import them through a subscription link or a local config file.
 
+## Screenshots
+
+| Disconnected | Connected | Node selection |
+| --- | --- | --- |
+| <img src="docs/screenshots/home-disconnected.jpg" alt="Disconnected" width="200"> | <img src="docs/screenshots/home-connected.jpg" alt="Connected" width="200"> | <img src="docs/screenshots/nodes.jpg" alt="Node selection" width="200"> |
+
+| Import nodes | Settings |
+| --- | --- |
+| <img src="docs/screenshots/import.jpg" alt="Import nodes" width="200"> | <img src="docs/screenshots/settings.jpg" alt="Settings" width="200"> |
+
+Node names in the screenshots are covered.
+
 ## Features
 
 - **One-tap connect**: creates a TUN interface through the system VPN API. The core takes over all traffic and routes it by rules.

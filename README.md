@@ -4,6 +4,18 @@
 
 Tivora 是一款运行在 HarmonyOS 上的 VPN 客户端，界面使用 ArkTS 开发，代理内核基于开源项目 [clash-rs](https://github.com/Watfaq/clash-rs)。应用本身不内置任何节点，用户通过订阅链接或本地配置文件导入节点。
 
+## 界面预览
+
+| 未连接 | 已连接 | 选择节点 |
+| --- | --- | --- |
+| <img src="docs/screenshots/home-disconnected.jpg" alt="未连接" width="200"> | <img src="docs/screenshots/home-connected.jpg" alt="已连接" width="200"> | <img src="docs/screenshots/nodes.jpg" alt="选择节点" width="200"> |
+
+| 导入节点 | 设置 |
+| --- | --- |
+| <img src="docs/screenshots/import.jpg" alt="导入节点" width="200"> | <img src="docs/screenshots/settings.jpg" alt="设置" width="200"> |
+
+截图中的节点名称已遮挡。
+
 ## 功能
 
 - **一键连接**：通过系统 VPN 接口创建虚拟网卡，由内核接管全部流量并按规则分流。
