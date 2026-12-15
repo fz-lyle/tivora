@@ -1,0 +1,7 @@
+# Rust 交叉编译到 HarmonyOS arm64 的链接器配置。
+[target.aarch64-unknown-linux-ohos]
+linker = "../ohos-clang.sh"
+
+[env]
+# clash-lib 使用了尚未稳定的编译器特性，上游同样通过该开关构建。
+RUSTC_BOOTSTRAP = "1"

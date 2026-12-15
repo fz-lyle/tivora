@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Tivora VPN 模块"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Tivora 主界面"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Tivora"
+    }
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  app: {
+    signingConfigs: [
+      {
+        name: 'default',
+        type: 'HarmonyOS',
+        material: {
+          certpath: '',
+          keyAlias: 'debugKey',
+          keyPassword: '',
+          profile: '',
+          signAlg: 'SHA256withECDSA',
+          storeFile: '',
+          storePassword: '',
+        },
+      },
+    ],
+    products: [
+      {
+        name: 'default',
+        compatibleSdkVersion: '5.0.5(17)',
+        runtimeOS: 'HarmonyOS',
+        buildOption: {
+          strictMode: {
+            caseSensitiveCheck: true,
+            useNormalizedOHMUrl: true,
+          },
+        },
+        signingConfig: 'default',
+      },
+    ],
+    buildModeSet: [
+      {
+        name: 'debug',
+      },
+      {
+        name: 'release',
+      },
+    ],
+  },
+  modules: [
+    {
+      name: 'entry',
+      srcPath: './entry',
+      targets: [
+        {
+          name: 'default',
+          applyToProducts: [
+            'default',
+          ],
+        },
+      ],
+    },
+  ],
+}

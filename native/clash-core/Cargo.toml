@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+# clash-rs 的三个 crate 以源码形式放在 vendor/clash-rs 下（上游 v0.12.0），便于针对鸿蒙打补丁。
+members = [
+    ".",
+    "vendor/clash-rs/clash-lib",
+    "vendor/clash-rs/clash-dns",
+    "vendor/clash-rs/clash-netstack",
+]
+
+[workspace.package]
+version = "0.12.0"
+repository = "https://github.com/Watfaq/clash-rs.git"
+edition = "2024"
+authors = ["https://github.com/Watfaq/clash-rs/graphs/contributors"]
+homepage = "https://github.com/watfaq/clash-rs"
+
+[workspace.lints.rust]
+warnings = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docker_test)', 'cfg(tokio_unstable)'] }
+
+[workspace.lints.clippy]
+redundant_clone = "deny"
+needless_collect = "deny"
+
+[patch.crates-io]
+# 与 clash-rs 上游保持一致：使用其维护的 rustls 分支。
+rustls = { git = "https://github.com/Watfaq/rustls.git", branch = "watfaq/0.23.46" }
+tokio-rustls = { git = "https://github.com/Watfaq/tokio-rustls.git", branch = "watfaq/0.26.4" }
+
+[package]
+name = "clash-core"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "clash_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+clash-lib = { path = "vendor/clash-rs/clash-lib", default-features = false, features = [
+    "tun",
+    "zero_copy",
+    "shadowsocks",
+    "tuic",
+    "ssh",
+    "wireguard",
+] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-log = "0.2"
+serde_yaml = { package = "yaml_serde", version = "0.10" }

@@ -1,0 +1,19 @@
+/node_modules
+/oh_modules
+/local.properties
+/.idea
+**/build
+/.hvigor
+.cxx
+/.clangd
+/.clang-format
+/.clang-tidy
+**/.test
+/.appanalyzer
+# Rust 原生模块的构建产物（由 scripts/build-native.sh 生成）
+/native/clash-core/target
+/entry/libs
+# 系统文件和本地打的源码压缩包
+.DS_Store
+/clash-source-*.zip
+__pycache__
