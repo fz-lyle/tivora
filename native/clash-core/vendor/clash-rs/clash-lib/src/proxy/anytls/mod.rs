@@ -4,8 +4,10 @@ use std::{collections::HashMap, io, sync::Arc};
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio_util::sync::CancellationToken;
+#[cfg(test)]
+use tokio::io::AsyncRead;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+mod pool;
 use tracing::{debug, warn};
 
 use crate::{
@@ -39,7 +41,7 @@ const CMD_SETTINGS: u8 = 4;
 const CMD_ALERT: u8 = 5;
 const CMD_UPDATE_PADDING_SCHEME: u8 = 6;
 const CMD_SERVER_SETTINGS: u8 = 10;
-/// Stream ID used for our single-stream multiplexing.
+/// First stream on a new session.
 const STREAM_ID: u32 = 1;
 
 /// Padding scheme advertised by this client: no padding on any packet.
@@ -111,7 +113,7 @@ pub struct HandlerOptions {
 
 pub struct Handler {
     opts: HandlerOptions,
-
+    pool: Arc<pool::Pool>,
     connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
 }
 
@@ -131,17 +133,70 @@ impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
         Self {
             opts,
+            pool: pool::Pool::new(None, None, None),
             connector: Default::default(),
         }
+    }
+
+    pub(crate) fn with_idle_options(
+        mut self,
+        interval: Option<u64>,
+        ttl: Option<u64>,
+        minimum: Option<u64>,
+    ) -> Self {
+        self.pool = pool::Pool::new(interval, ttl, minimum);
+        self
+    }
+
+    async fn dial(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+        connector: &dyn RemoteConnector,
+    ) -> io::Result<AnyStream> {
+        // Never transfer a live socket across chains, interfaces or route marks.
+        let reusable = sess.iface.is_none()
+            && sess.so_mark.is_none()
+            && std::ptr::addr_eq(connector, GLOBAL_DIRECT_CONNECTOR.as_ref());
+        let started = std::time::Instant::now();
+        if reusable && let Some(stream) = self.pool.resume(sess).await {
+            tracing::info!(
+                resume_ms = started.elapsed().as_millis() as u64,
+                "anytls session reused"
+            );
+            return Ok(stream);
+        }
+        let raw = connector
+            .connect_stream(
+                resolver,
+                &self.opts.server,
+                self.opts.port,
+                sess.iface.as_ref(),
+                sess.so_mark,
+            )
+            .await?;
+        self.inner_proxy_stream(raw, sess, reusable).await
     }
 
     async fn inner_proxy_stream(
         &self,
         s: AnyStream,
         sess: &Session,
+        reusable: bool,
     ) -> io::Result<AnyStream> {
         let s = if let Some(tls_client) = self.opts.tls.as_ref() {
-            tls_client.wrap(s).await?
+            let started = std::time::Instant::now();
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tls_client.wrap(s),
+            )
+            .await;
+            tracing::info!(
+                tls_ms = started.elapsed().as_millis() as u64,
+                ok = matches!(result, Ok(Ok(_))),
+                "anytls handshake"
+            );
+            result??
         } else {
             s
         };
@@ -152,13 +207,14 @@ impl Handler {
             s
         };
 
-        self.open_anytls_stream(s, sess).await
+        self.open_anytls_stream(s, sess, reusable).await
     }
 
     async fn open_anytls_stream(
         &self,
         mut stream: AnyStream,
         sess: &Session,
+        reusable: bool,
     ) -> io::Result<AnyStream> {
         // Build the ENTIRE handshake in one buffer so it is sent as a single
         // TLS application-data record.  sing-box reads the first record as a
@@ -188,124 +244,7 @@ impl Handler {
         stream.write_all(&handshake).await?;
         stream.flush().await?;
 
-        let (mut remote_read, mut remote_write) = tokio::io::split(stream);
-        let (app_stream, relay_stream) = tokio::io::duplex(duplex_buffer_size());
-        let (mut relay_read, mut relay_write) = tokio::io::split(relay_stream);
-        let name_a = self.opts.name.clone();
-        let name_b = self.opts.name.clone();
-
-        let cancel = CancellationToken::new();
-        let cancel_a = cancel.clone();
-        let cancel_b = cancel;
-
-        tokio::spawn(async move {
-            // The frame header goes in front of the payload so each frame is
-            // written from this buffer without an extra copy or allocation.
-            let mut buf = vec![0u8; FRAME_HEADER_LEN + relay_buffer_size()];
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel_a.cancelled() => break,
-                    result = relay_read.read(&mut buf[FRAME_HEADER_LEN..]) => {
-                        let n = match result {
-                            Ok(n) => n,
-                            Err(err) => {
-                                debug!("anytls {} relay read error: {}", name_a, err);
-                                cancel_a.cancel();
-                                break;
-                            }
-                        };
-
-                        if n == 0 {
-                            if let Err(err) =
-                                Self::write_frame(&mut remote_write, CMD_FIN, STREAM_ID, &[])
-                                    .await
-                            {
-                                debug!("anytls {} send FIN failed: {}", name_a, err);
-                            }
-                            if let Err(err) = remote_write.flush().await {
-                                debug!("anytls {} flush FIN failed: {}", name_a, err);
-                            }
-                            cancel_a.cancel();
-                            break;
-                        }
-
-                        buf[0] = CMD_PSH;
-                        buf[1..5].copy_from_slice(&STREAM_ID.to_be_bytes());
-                        // n <= relay_buffer_size() <= u16::MAX
-                        buf[5..7].copy_from_slice(&(n as u16).to_be_bytes());
-                        if let Err(err) =
-                            remote_write.write_all(&buf[..FRAME_HEADER_LEN + n]).await
-                        {
-                            debug!("anytls {} send PSH failed: {}", name_a, err);
-                            cancel_a.cancel();
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel_b.cancelled() => break,
-                    result = Self::read_frame(&mut remote_read) => {
-                        let (cmd, stream_id, data) = match result {
-                            Ok(frame) => frame,
-                            Err(err) => {
-                                debug!("anytls {} read frame failed: {}", name_b, err);
-                                cancel_b.cancel();
-                                break;
-                            }
-                        };
-
-                        if stream_id != STREAM_ID {
-                            debug!(
-                                "anytls {} ignores frame for unexpected stream id {}",
-                                name_b, stream_id
-                            );
-                            continue;
-                        }
-
-                        match cmd {
-                            CMD_PSH => {
-                                if let Err(err) = relay_write.write_all(&data).await {
-                                    debug!("anytls {} relay write failed: {}", name_b, err);
-                                    cancel_b.cancel();
-                                    break;
-                                }
-                            }
-                            CMD_FIN => {
-                                if let Err(err) = relay_write.shutdown().await {
-                                    debug!(
-                                        "anytls {} relay shutdown failed: {}",
-                                        name_b, err
-                                    );
-                                }
-                                cancel_b.cancel();
-                                break;
-                            }
-                            CMD_ALERT => {
-                                let msg = String::from_utf8_lossy(&data);
-                                warn!("anytls {} alert: {}", name_b, msg);
-                                let _ = relay_write.shutdown().await;
-                                cancel_b.cancel();
-                                break;
-                            }
-                            // v2: server settings / padding-scheme update — read
-                            // and discard; we use a fixed no-padding scheme.
-                            CMD_SERVER_SETTINGS | CMD_UPDATE_PADDING_SCHEME => {}
-                            CMD_WASTE | CMD_SYN | CMD_SETTINGS => {}
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        });
-
-        Ok(Box::new(app_stream))
+        Ok(pool::Wire::new(stream).relay(reusable.then(|| self.pool.clone())))
     }
 
     /// Encodes a frame into a `BytesMut` without any I/O.
@@ -355,6 +294,7 @@ impl Handler {
         writer.write_all(&buf).await
     }
 
+    #[cfg(test)]
     async fn read_frame(
         reader: &mut (impl AsyncRead + Unpin),
     ) -> io::Result<(u8, u32, Vec<u8>)> {
@@ -454,17 +394,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedInstrumentedStream> {
-        let stream = connector
-            .connect_stream(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                sess.iface.as_ref(),
-                sess.so_mark,
-            )
-            .await?;
-
-        let s = self.inner_proxy_stream(stream, sess).await?;
+        let s = self.dial(sess, resolver, connector).await?;
         let chained = InstrumentedStreamWrapper::new(s);
         chained.append_to_chain(self.name()).await;
         Ok(Box::new(chained))
@@ -476,16 +406,6 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedInstrumentedDatagram> {
-        let stream = connector
-            .connect_stream(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                sess.iface.as_ref(),
-                sess.so_mark,
-            )
-            .await?;
-
         // AnyTLS UDP follows udp-over-tcp v2:
         // 1) open stream to sp.v2.udp-over-tcp.arpa
         // 2) send connect request (isConnect + real udp destination)
@@ -496,7 +416,7 @@ impl OutboundHandler for Handler {
             0,
         ))?;
 
-        let mut stream = self.inner_proxy_stream(stream, &proxy_sess).await?;
+        let mut stream = self.dial(&proxy_sess, resolver, connector).await?;
         let request = Self::encode_uot_connect_request(&sess.destination);
         stream.write_all(&request).await?;
         stream.flush().await?;
@@ -741,7 +661,10 @@ mod tests {
         };
         let (client, mut server) = duplex(65536);
 
-        let _app = h.open_anytls_stream(Box::new(client), &sess).await.unwrap();
+        let _app = h
+            .open_anytls_stream(Box::new(client), &sess, true)
+            .await
+            .unwrap();
 
         // Password SHA256 hash
         let mut hash_buf = [0u8; 32];
@@ -790,7 +713,10 @@ mod tests {
         };
         let (client, mut server) = duplex(65536);
 
-        let mut app = h.open_anytls_stream(Box::new(client), &sess).await.unwrap();
+        let mut app = h
+            .open_anytls_stream(Box::new(client), &sess, true)
+            .await
+            .unwrap();
 
         // Drain the initial handshake bytes from server side.
         let mut hash_buf = [0u8; 32];
@@ -823,7 +749,10 @@ mod tests {
         };
         let (client, mut server) = duplex(65536);
 
-        let _app = h.inner_proxy_stream(Box::new(client), &sess).await.unwrap();
+        let _app = h
+            .inner_proxy_stream(Box::new(client), &sess, true)
+            .await
+            .unwrap();
 
         // Verify the password hash is the first thing written.
         let mut hash_buf = [0u8; 32];
