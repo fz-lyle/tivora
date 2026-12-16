@@ -44,6 +44,9 @@ def main():
         if rule_type in ('PROCESS-NAME', 'PROCESS-PATH') \
                 or target not in (proxy_group, direct_group, 'DIRECT', 'REJECT'):
             continue
+        # 有映射的 Fake-IP 已在分流前还原为域名，剩余地址不能直接拨号。
+        if rule.startswith('IP-CIDR,198.18.0.0/16,'):
+            rule = 'IP-CIDR,198.18.0.0/16,REJECT,no-resolve'
         rules.append(rule)
     if not rules or not rules[-1].startswith('MATCH'):
         rules.append('MATCH,DIRECT')
@@ -75,6 +78,8 @@ def main():
             'enhanced-mode': dns.get('enhanced-mode', 'fake-ip'),
             'use-hosts': True,
             'default-nameserver': dns.get('default-nameserver', ['223.5.5.5', '119.29.29.29']),
+            # 节点域名单独解析，UDP 丢包时可走 TCP，不依赖节点自身。
+            'proxy-server-nameserver': ['223.5.5.5', '119.29.29.29', 'tcp://223.5.5.5', 'tcp://119.29.29.29'],
             'nameserver': dns.get('nameserver', ['223.5.5.5', '119.29.29.29']),
         },
         'proxy-groups': groups,

@@ -17,6 +17,11 @@ dns:
   - 119.29.29.29
   - 223.5.5.5
   - 114.114.114.114
+  proxy-server-nameserver:
+  - 223.5.5.5
+  - 119.29.29.29
+  - tcp://223.5.5.5
+  - tcp://119.29.29.29
   nameserver:
   - 119.29.29.29
   - 223.5.5.5
@@ -56,7 +61,7 @@ rules:
 - IP-CIDR,127.0.0.0/8,🚀 直连,no-resolve
 - IP-CIDR,172.16.0.0/12,🚀 直连,no-resolve
 - IP-CIDR,192.168.0.0/16,🚀 直连,no-resolve
-- IP-CIDR,198.18.0.0/16,🚀 直连,no-resolve
+- IP-CIDR,198.18.0.0/16,REJECT,no-resolve
 - IP-CIDR,224.0.0.0/4,🚀 直连,no-resolve
 - IP-CIDR6,::1/128,🚀 直连,no-resolve
 - IP-CIDR6,fc00::/7,🚀 直连,no-resolve

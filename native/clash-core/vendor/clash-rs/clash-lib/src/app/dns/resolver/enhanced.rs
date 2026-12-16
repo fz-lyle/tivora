@@ -67,6 +67,7 @@ pub struct EnhancedResolver {
     fallback_ip_filters: Option<Vec<Box<dyn FallbackIPFilter>>>,
 
     lru_cache: Option<std::sync::RwLock<ResponseCacheState>>,
+    proxy_cache: Option<std::sync::RwLock<ResponseCacheState>>,
     policy: Option<trie::StringTrie<Vec<ThreadSafeDNSClient>>>,
 
     proxy_resolver: Option<Vec<ThreadSafeDNSClient>>,
@@ -118,6 +119,7 @@ impl EnhancedResolver {
             fallback_domain_filters: None,
             fallback_ip_filters: None,
             lru_cache: None,
+            proxy_cache: None,
             policy: None,
 
             proxy_resolver: None,
@@ -181,6 +183,7 @@ impl EnhancedResolver {
             fallback_domain_filters: None,
             fallback_ip_filters: None,
             lru_cache: None,
+            proxy_cache: None,
             policy: None,
 
             proxy_resolver: None,
@@ -305,6 +308,9 @@ impl EnhancedResolver {
                 None
             },
             lru_cache: Some(std::sync::RwLock::new(ResponseCacheState::new(1024))),
+            proxy_cache: proxy_resolver
+                .as_ref()
+                .map(|_| std::sync::RwLock::new(ResponseCacheState::new(128))),
             policy: if !cfg.nameserver_policy.is_empty() {
                 let mut p = trie::StringTrie::new();
                 for (domain, ns) in &cfg.nameserver_policy {
@@ -507,7 +513,18 @@ impl EnhancedResolver {
 
         trace!(q = q.to_string(), "start");
 
-        let cache_generation = if let Some(lru_lock) = &self.lru_cache
+        // Isolate node records from application traffic, keeping DNS TTL and
+        // the same generation guard against stale in-flight responses.
+        let cache = if self.proxy_cache.is_some()
+            && Self::is_ip_request(q)
+            && Self::domain_name_of_message(message)
+                .is_some_and(|host| self.is_proxy_server_domain(&host))
+        {
+            self.proxy_cache.as_ref()
+        } else {
+            self.lru_cache.as_ref()
+        };
+        let cache_generation = if let Some(lru_lock) = cache
             && let Ok(guard) = lru_lock.read()
         {
             if let Some(Ok(cached)) = guard.entries.get(q, Instant::now()).map(|c| {
@@ -527,16 +544,16 @@ impl EnhancedResolver {
         };
 
         trace!(q = q.to_string(), "querying resolver");
-        let res =
-            self.exchange_no_cache(message, cache_generation)
-                .await
-                .map(|mut r| {
-                    if let Some(edns) = r.edns.as_mut() {
-                        // Remove only padding options, keep everything else
-                        edns.options_mut().remove(rr::rdata::opt::EdnsCode::Padding);
-                    }
-                    r
-                });
+        let res = self
+            .exchange_no_cache(message, cache, cache_generation)
+            .await
+            .map(|mut r| {
+                if let Some(edns) = r.edns.as_mut() {
+                    // Remove only padding options, keep everything else
+                    edns.options_mut().remove(rr::rdata::opt::EdnsCode::Padding);
+                }
+                r
+            });
         trace!(q = q.to_string(), "query completed");
         res
     }
@@ -544,6 +561,7 @@ impl EnhancedResolver {
     async fn exchange_no_cache(
         &self,
         message: &op::Message,
+        cache: Option<&std::sync::RwLock<ResponseCacheState>>,
         cache_generation: Option<u64>,
     ) -> anyhow::Result<op::Message> {
         let q = message.queries.first().unwrap();
@@ -564,7 +582,7 @@ impl EnhancedResolver {
 
         if let Ok(msg) = &rv
             && let Some(generation) = cache_generation
-            && let Some(lru_lock) = &self.lru_cache
+            && let Some(lru_lock) = cache
             && !(q.query_type() == rr::RecordType::TXT
                 && q.name().to_ascii().starts_with("_acme-challenge."))
             && msg.metadata.response_code != op::ResponseCode::NXDomain
@@ -628,7 +646,41 @@ impl EnhancedResolver {
                 "using proxy-server-nameserver for proxy server domain: {}",
                 domain
             );
-            return EnhancedResolver::batch_exchange(proxy_resolver, message).await;
+            // Concurrent dials share a single lookup. Retry a lost query early.
+            let upstream = async {
+                for budget_ms in [650, 1000, 1850] {
+                    let attempt = tokio::time::timeout(
+                        Duration::from_millis(budget_ms),
+                        Self::batch_exchange(proxy_resolver, message),
+                    )
+                    .await;
+                    match attempt {
+                        Ok(result) => return result,
+                        Err(_) => warn!(budget_ms, "node DNS attempt timed out"),
+                    }
+                }
+                Err(Error::DNSError("node DNS query timeout".into()).into())
+            };
+            // Only the protected OHOS VPN process may ask the system for a
+            // configured node. Never use this fallback for application traffic.
+            #[cfg(target_env = "ohos")]
+            if message.queries[0].query_type() == rr::RecordType::A {
+                let system = async {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let addresses =
+                        tokio::net::lookup_host((domain.as_str(), 0)).await.ok()?;
+                    Self::node_response(message, addresses.map(|a| a.ip()))
+                };
+                tokio::pin!(upstream);
+                tokio::select! {
+                    result = &mut upstream => return result,
+                    Some(reply) = system => {
+                        tracing::info!("node DNS system fallback");
+                        return Ok(reply);
+                    }
+                }
+            }
+            return upstream.await;
         }
 
         if let Some(matched) = self.match_policy(message) {
@@ -711,6 +763,34 @@ impl EnhancedResolver {
                 || q.query_type() == rr::RecordType::AAAA)
     }
 
+    #[cfg(any(target_env = "ohos", test))]
+    fn node_response(
+        message: &op::Message,
+        addresses: impl Iterator<Item = net::IpAddr>,
+    ) -> Option<op::Message> {
+        let mut reply = build_dns_response_message(message, true, false);
+        let mut seen = std::collections::HashSet::new();
+        for ip in addresses {
+            let net::IpAddr::V4(ip) = ip else { continue };
+            if ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || ip.octets()[..2] == [198, 18]
+                || !seen.insert(ip)
+            {
+                continue;
+            }
+            // getaddrinfo provides no TTL. Keep fallback data short-lived.
+            reply.add_answer(rr::Record::from_rdata(
+                message.queries[0].name().clone(),
+                30,
+                rr::RData::A(rr::rdata::A(ip)),
+            ));
+        }
+        (!reply.answers.is_empty()).then_some(reply)
+    }
+
     fn domain_name_of_message(m: &op::Message) -> Option<String> {
         m.queries
             .first()
@@ -760,6 +840,42 @@ impl EnhancedResolver {
 
 #[async_trait]
 impl ClashResolver for EnhancedResolver {
+    async fn resolve_all(
+        &self,
+        host: &str,
+        enhanced: bool,
+    ) -> anyhow::Result<Vec<net::IpAddr>> {
+        if let Some(ip) = parse_ip_literal(host) {
+            return Ok(vec![ip]);
+        }
+        // Keep hosts and fake-IP leases on the normal enhanced path.
+        if enhanced
+            && (self.hosts_entry(host).is_some()
+                || self.fake_dns_for(host).is_some())
+        {
+            return Ok(self.resolve(host, true).await?.into_iter().collect());
+        }
+        let v4 = self.lookup_ip(host, rr::RecordType::A);
+        let mut ips = if self.ipv6() {
+            let (v6, v4) =
+                tokio::join!(self.lookup_ip(host, rr::RecordType::AAAA), v4);
+            match (v6, v4) {
+                (Ok(mut v6), Ok(v4)) => {
+                    v6.extend(v4);
+                    v6
+                }
+                (Ok(ips), _) | (_, Ok(ips)) => ips,
+                (_, Err(err)) => return Err(err),
+            }
+        } else {
+            v4.await?
+        };
+        // Preserve DNS order. The dialer staggers subsequent candidates by 200ms.
+        let mut seen = std::collections::HashSet::new();
+        ips.retain(|ip| seen.insert(*ip));
+        Ok(ips)
+    }
+
     #[instrument(skip(self), level = "trace")]
     async fn resolve(
         &self,
@@ -922,9 +1038,10 @@ impl ClashResolver for EnhancedResolver {
             guard.clear();
             trace!("reverse_lookup_cache cleared due to memory pressure");
         }
-        if let Some(lru_lock) = &self.lru_cache
-            && let Ok(mut guard) = lru_lock.write()
-        {
+        for lru_lock in [&self.lru_cache, &self.proxy_cache].into_iter().flatten() {
+            let Ok(mut guard) = lru_lock.write() else {
+                continue;
+            };
             guard.entries = hickory_resolver::ResponseCache::new(
                 guard.capacity,
                 Default::default(),
@@ -1815,6 +1932,103 @@ dns:
             ..Default::default()
         };
         (config, ns)
+    }
+
+    #[test]
+    fn node_system_lookup_excludes_tun_and_retains_unique_candidates() {
+        let msg = query("node.test.", rr::RecordType::A);
+        let input = [
+            "198.18.0.2",
+            "198.18.7.1",
+            "::1",
+            "127.0.0.1",
+            "192.0.2.1",
+            "192.0.2.2",
+            "192.0.2.1",
+        ];
+        let reply = EnhancedResolver::node_response(
+            &msg,
+            input.iter().map(|s| s.parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(reply.answers.len(), 2);
+        assert!(
+            EnhancedResolver::node_response(
+                &msg,
+                input[..4].iter().map(|s| s.parse().unwrap())
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn node_addresses_use_dedicated_dns_and_ttl_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Debug, Default)]
+        struct Nodes(AtomicUsize);
+        #[async_trait::async_trait]
+        impl crate::app::dns::Client for Nodes {
+            fn id(&self) -> String {
+                "nodes".into()
+            }
+            async fn exchange(
+                &self,
+                req: &op::Message,
+            ) -> anyhow::Result<op::Message> {
+                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                    // Simulate a lost first query.
+                    std::future::pending::<()>().await;
+                }
+                let mut reply = crate::app::dns::helper::build_dns_response_message(
+                    req, true, false,
+                );
+                for octet in [1, 2, 1] {
+                    reply.add_answer(rr::Record::from_rdata(
+                        req.queries[0].name().clone(),
+                        60,
+                        rr::RData::A(rr::rdata::A(Ipv4Addr::new(192, 0, 2, octet))),
+                    ));
+                }
+                Ok(reply)
+            }
+        }
+        let store = tempfile::tempdir().unwrap();
+        let cache = crate::app::profile::ThreadSafeCacheFile::new(
+            store.path().join("cache.db").to_str().unwrap(),
+            false,
+        );
+        let mut resolver = EnhancedResolver::new(
+            make_proxy_nameserver_config().0,
+            cache,
+            None,
+            make_outbound_registry(&[("proxy", "node.test")]),
+            None,
+        )
+        .await;
+        let nodes = Arc::new(Nodes::default());
+        resolver.proxy_resolver = Some(vec![nodes.clone()]);
+        resolver.main.clear();
+        resolver.set_ipv6(false);
+        for _ in 0..2 {
+            let ips = resolver.resolve_all("node.test", false).await.unwrap();
+            assert_eq!(
+                ips,
+                ["192.0.2.1", "192.0.2.2"]
+                    .map(|s| s.parse::<net::IpAddr>().unwrap())
+            );
+        }
+        assert_eq!(nodes.0.load(Ordering::Relaxed), 2);
+        resolver.clear_cache().await;
+        assert_eq!(
+            resolver
+                .resolve_all("node.test", false)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(nodes.0.load(Ordering::Relaxed), 3);
+        assert!(resolver.resolve_all("unrelated.test", false).await.is_err());
     }
 
     #[tokio::test]

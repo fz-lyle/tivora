@@ -73,6 +73,7 @@ impl RemoteConnector for DirectConnector {
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyStream> {
+        let start = std::time::Instant::now();
         let addrs: Vec<SocketAddr> = if let Some(ip) =
             crate::app::dns::parse_ip_literal(address)
         {
@@ -81,6 +82,12 @@ impl RemoteConnector for DirectConnector {
             let ips = resolver
                 .resolve_all(address, false)
                 .await
+                .inspect_err(|_| {
+                    tracing::warn!(
+                        dns_ms = start.elapsed().as_millis() as u64,
+                        "node lookup failed"
+                    )
+                })
                 .map_err(|v| new_io_error(format!("can't resolve dns: {v}")))?;
             if ips.is_empty() {
                 let ip = resolver
@@ -96,9 +103,16 @@ impl RemoteConnector for DirectConnector {
             }
         };
 
-        new_tcp_stream_happy_eyeballs(&addrs, iface, so_mark)
-            .await
-            .map(|x| Box::new(x) as _)
+        let dial = std::time::Instant::now();
+        let result = new_tcp_stream_happy_eyeballs(&addrs, iface, so_mark).await;
+        tracing::info!(
+            dns_ms = (dial - start).as_millis() as u64,
+            tcp_ms = dial.elapsed().as_millis() as u64,
+            candidates = addrs.len(),
+            ok = result.is_ok(),
+            "node dial"
+        );
+        result.map(|x| Box::new(x) as _)
     }
 
     async fn connect_datagram(
