@@ -112,17 +112,17 @@ export async function importFile(dir: string, context: common.Context): Promise<
   }
   const uri = uris[0];
   // 选择器返回的是 file:// 开头的地址，不能当普通路径用，要先打开再按描述符读取。
-  const file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+  const file: fileIo.File = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
   let content: string;
   try {
     const buffer = new ArrayBuffer(MAX_BYTES + 1);
-    const size = fileIo.readSync(file.fd, buffer);
+    const size: number = await fileIo.read(file.fd, buffer);
     if (size > MAX_BYTES) {
       throw new Error('文件超过 5 MB，无法导入');
     }
     content = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buffer.slice(0, size)));
   } finally {
-    fileIo.closeSync(file);
+    await fileIo.close(file);
   }
   return saveSource(dir, content, nameOf(uri), '');
 }
